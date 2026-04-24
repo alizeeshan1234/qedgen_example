@@ -1,7 +1,8 @@
 use anchor_lang::prelude::*;
+use anchor_lang::accounts::lazy_account::LazyAccount;
 use anchor_spl::token::{self, Mint, MintTo, Token, TokenAccount, Transfer};
 
-use crate::state::Pool;
+use crate::state::{Pool, LazyPool};
 
 #[derive(Accounts)]
 pub struct AddLiquidity<'info> {
@@ -24,7 +25,7 @@ pub struct AddLiquidity<'info> {
         seeds = [b"pool".as_ref(), mint_a.key().as_ref(), mint_b.key().as_ref()],
         bump
     )]
-    pub pool: Box<Account<'info, Pool>>,
+    pub pool: LazyAccount<'info, Pool>,
 
     #[account(
         mut,
@@ -74,8 +75,6 @@ pub struct AddLiquidity<'info> {
 pub fn handler(ctx: Context<AddLiquidity>, amount_a: u64, amount_b: u64) -> Result<()> {
     require!(amount_a > 0 && amount_b > 0, crate::error::ErrorCode::ZeroAmount);
 
-    let pool = &mut ctx.accounts.pool;
-
     let cpi_program = *ctx.accounts.token_program.key;
 
     token::transfer(
@@ -102,20 +101,24 @@ pub fn handler(ctx: Context<AddLiquidity>, amount_a: u64, amount_b: u64) -> Resu
         amount_b,
     )?;
 
-    let lp_to_mint: u64 = if pool.total_lp_supply == 0 {
+    let total_lp_supply = *ctx.accounts.pool.load_total_lp_supply()?;
+
+    let lp_to_mint: u64 = if total_lp_supply == 0 {
         let product = (amount_a as u128)
             .checked_mul(amount_b as u128)
             .ok_or(crate::error::ErrorCode::MathOverflow)?;
         integer_sqrt(product) as u64
     } else {
+        let token_a_amount = *ctx.accounts.pool.load_token_a_amount()?;
+        let token_b_amount = *ctx.accounts.pool.load_token_b_amount()?;
         let from_a = (amount_a as u128)
-            .checked_mul(pool.total_lp_supply as u128)
+            .checked_mul(total_lp_supply as u128)
             .ok_or(crate::error::ErrorCode::MathOverflow)?
-            / pool.token_a_amount as u128;
+            / token_a_amount as u128;
         let from_b = (amount_b as u128)
-            .checked_mul(pool.total_lp_supply as u128)
+            .checked_mul(total_lp_supply as u128)
             .ok_or(crate::error::ErrorCode::MathOverflow)?
-            / pool.token_b_amount as u128;
+            / token_b_amount as u128;
         std::cmp::min(from_a, from_b) as u64
     };
 
@@ -137,18 +140,18 @@ pub fn handler(ctx: Context<AddLiquidity>, amount_a: u64, amount_b: u64) -> Resu
         lp_to_mint,
     )?;
 
-    pool.token_a_amount = pool
-        .token_a_amount
-        .checked_add(amount_a)
-        .ok_or(crate::error::ErrorCode::MathOverflow)?;
-    pool.token_b_amount = pool
-        .token_b_amount
-        .checked_add(amount_b)
-        .ok_or(crate::error::ErrorCode::MathOverflow)?;
-    pool.total_lp_supply = pool
-        .total_lp_supply
-        .checked_add(lp_to_mint)
-        .ok_or(crate::error::ErrorCode::MathOverflow)?;
+    {
+        let mut a = ctx.accounts.pool.load_mut_token_a_amount()?;
+        *a = a.checked_add(amount_a).ok_or(crate::error::ErrorCode::MathOverflow)?;
+    }
+    {
+        let mut b = ctx.accounts.pool.load_mut_token_b_amount()?;
+        *b = b.checked_add(amount_b).ok_or(crate::error::ErrorCode::MathOverflow)?;
+    }
+    {
+        let mut s = ctx.accounts.pool.load_mut_total_lp_supply()?;
+        *s = s.checked_add(lp_to_mint).ok_or(crate::error::ErrorCode::MathOverflow)?;
+    }
 
     msg!(
         "Added liquidity: a={}, b={}, lp_minted={}",

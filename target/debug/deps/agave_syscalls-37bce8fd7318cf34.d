@@ -1,0 +1,9 @@
+/Users/mohammedzeeshan/Desktop/anchor_v2_example/target/debug/deps/agave_syscalls-37bce8fd7318cf34.d: /Users/mohammedzeeshan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/agave-syscalls-3.1.12/src/lib.rs /Users/mohammedzeeshan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/agave-syscalls-3.1.12/src/cpi.rs /Users/mohammedzeeshan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/agave-syscalls-3.1.12/src/logging.rs /Users/mohammedzeeshan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/agave-syscalls-3.1.12/src/mem_ops.rs /Users/mohammedzeeshan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/agave-syscalls-3.1.12/src/sysvar.rs
+
+/Users/mohammedzeeshan/Desktop/anchor_v2_example/target/debug/deps/libagave_syscalls-37bce8fd7318cf34.rmeta: /Users/mohammedzeeshan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/agave-syscalls-3.1.12/src/lib.rs /Users/mohammedzeeshan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/agave-syscalls-3.1.12/src/cpi.rs /Users/mohammedzeeshan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/agave-syscalls-3.1.12/src/logging.rs /Users/mohammedzeeshan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/agave-syscalls-3.1.12/src/mem_ops.rs /Users/mohammedzeeshan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/agave-syscalls-3.1.12/src/sysvar.rs
+
+/Users/mohammedzeeshan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/agave-syscalls-3.1.12/src/lib.rs:
+/Users/mohammedzeeshan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/agave-syscalls-3.1.12/src/cpi.rs:
+/Users/mohammedzeeshan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/agave-syscalls-3.1.12/src/logging.rs:
+/Users/mohammedzeeshan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/agave-syscalls-3.1.12/src/mem_ops.rs:
+/Users/mohammedzeeshan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/agave-syscalls-3.1.12/src/sysvar.rs:

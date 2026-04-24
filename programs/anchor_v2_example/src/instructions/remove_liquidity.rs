@@ -1,7 +1,8 @@
 use anchor_lang::prelude::*;
+use anchor_lang::accounts::lazy_account::LazyAccount;
 use anchor_spl::token::{self, Burn, Mint, Token, TokenAccount, Transfer};
 
-use crate::state::Pool;
+use crate::state::{Pool, LazyPool};
 
 #[derive(Accounts)]
 pub struct RemoveLiquidity<'info> {
@@ -24,7 +25,7 @@ pub struct RemoveLiquidity<'info> {
         seeds = [b"pool".as_ref(), mint_a.key().as_ref(), mint_b.key().as_ref()],
         bump
     )]
-    pub pool: Box<Account<'info, Pool>>,
+    pub pool: LazyAccount<'info, Pool>,
 
     #[account(
         mut,
@@ -74,25 +75,24 @@ pub struct RemoveLiquidity<'info> {
 pub fn handler(ctx: Context<RemoveLiquidity>, lp_amount: u64) -> Result<()> {
     require!(lp_amount > 0, crate::error::ErrorCode::ZeroAmount);
 
-    let pool = &mut ctx.accounts.pool;
-
+    let total_lp_supply = *ctx.accounts.pool.load_total_lp_supply()?;
     require!(
-        pool.total_lp_supply > 0,
+        total_lp_supply > 0,
         crate::error::ErrorCode::InsufficientLiquidityMinted
     );
 
-    // Proportional share:
-    //   out_a = reserve_a * lp_amount / total_lp_supply
-    //   out_b = reserve_b * lp_amount / total_lp_supply
-    let out_a: u64 = ((pool.token_a_amount as u128)
-        .checked_mul(lp_amount as u128)
-        .ok_or(crate::error::ErrorCode::MathOverflow)?
-        / pool.total_lp_supply as u128) as u64;
+    let token_a_amount = *ctx.accounts.pool.load_token_a_amount()?;
+    let token_b_amount = *ctx.accounts.pool.load_token_b_amount()?;
 
-    let out_b: u64 = ((pool.token_b_amount as u128)
+    let out_a: u64 = ((token_a_amount as u128)
         .checked_mul(lp_amount as u128)
         .ok_or(crate::error::ErrorCode::MathOverflow)?
-        / pool.total_lp_supply as u128) as u64;
+        / total_lp_supply as u128) as u64;
+
+    let out_b: u64 = ((token_b_amount as u128)
+        .checked_mul(lp_amount as u128)
+        .ok_or(crate::error::ErrorCode::MathOverflow)?
+        / total_lp_supply as u128) as u64;
 
     require!(
         out_a > 0 && out_b > 0,
@@ -101,7 +101,6 @@ pub fn handler(ctx: Context<RemoveLiquidity>, lp_amount: u64) -> Result<()> {
 
     let cpi_program = *ctx.accounts.token_program.key;
 
-    // 1. Burn LP tokens from the provider.
     token::burn(
         CpiContext::new(
             cpi_program,
@@ -114,8 +113,6 @@ pub fn handler(ctx: Context<RemoveLiquidity>, lp_amount: u64) -> Result<()> {
         lp_amount,
     )?;
 
-    // 2. Transfer token A + B from vaults back to provider.
-    //    Vaults' authority is the mint_authority PDA, so we need to sign with its seeds.
     let bump = ctx.bumps.mint_authority;
     let signer_seeds: &[&[&[u8]]] = &[&[b"mint_authority".as_ref(), &[bump]]];
 
@@ -145,19 +142,18 @@ pub fn handler(ctx: Context<RemoveLiquidity>, lp_amount: u64) -> Result<()> {
         out_b,
     )?;
 
-    // 3. Update pool reserves + supply.
-    pool.token_a_amount = pool
-        .token_a_amount
-        .checked_sub(out_a)
-        .ok_or(crate::error::ErrorCode::MathOverflow)?;
-    pool.token_b_amount = pool
-        .token_b_amount
-        .checked_sub(out_b)
-        .ok_or(crate::error::ErrorCode::MathOverflow)?;
-    pool.total_lp_supply = pool
-        .total_lp_supply
-        .checked_sub(lp_amount)
-        .ok_or(crate::error::ErrorCode::MathOverflow)?;
+    {
+        let mut a = ctx.accounts.pool.load_mut_token_a_amount()?;
+        *a = a.checked_sub(out_a).ok_or(crate::error::ErrorCode::MathOverflow)?;
+    }
+    {
+        let mut b = ctx.accounts.pool.load_mut_token_b_amount()?;
+        *b = b.checked_sub(out_b).ok_or(crate::error::ErrorCode::MathOverflow)?;
+    }
+    {
+        let mut s = ctx.accounts.pool.load_mut_total_lp_supply()?;
+        *s = s.checked_sub(lp_amount).ok_or(crate::error::ErrorCode::MathOverflow)?;
+    }
 
     msg!(
         "Removed liquidity: lp_burned={}, out_a={}, out_b={}",

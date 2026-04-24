@@ -18,3 +18,6 @@ pub use add_liquidity::*;
 
 pub mod remove_liquidity;
 pub use remove_liquidity::*;
+
+pub mod get_pool_reserves;
+pub use get_pool_reserves::*;

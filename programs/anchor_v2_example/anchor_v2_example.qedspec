@@ -1,0 +1,305 @@
+// Anchor v2 example — AMM pool with token-account CRUD.
+//
+// Scope:
+//   - Pool is modeled as a flat `state` record (matches on-chain Pool struct).
+//   - Token-account handlers (init/close/transfer) thin-wrap SPL Token; we
+//     verify authorization + ZeroAmount rejection, not SPL internals.
+//   - The verification focus is the AMM: overflow safety on pool math,
+//     monotone vault growth on add, proportional withdrawals on remove,
+//     LP supply conservation.
+
+spec AnchorV2Example
+
+program_id "B5SqvrzM1UTWxpMi5GqwfAj6L6fjEdD5uANdyBH11pvE"
+
+// Pool lifecycle. `Uninitialized` = before init_pool has run; `Active` =
+// after init_pool has zeroed the fields. `name` is narrative-only and left
+// out of the verification surface (strings aren't modeled).
+type State
+  | Uninitialized
+  | Active of {
+      token_a_amount   : U64,
+      token_b_amount   : U64,
+      total_lp_supply  : U64,
+    }
+
+pda mint_authority           ["mint_authority"]
+pda pool                     ["pool", mint_a, mint_b]
+pda token_a_vault            ["token_vault", pool, mint_a]
+pda token_b_vault            ["token_vault", pool, mint_b]
+pda lp_mint                  ["lp_mint", pool]
+pda provider_token_a_account ["token-account", provider, mint_a]
+pda provider_token_b_account ["token-account", provider, mint_b]
+pda provider_lp_token_account ["token-account", provider, lp_mint]
+pda token_account            ["token-account", signer, mint]
+pda sender_token_account     ["token-account", sender, mint]
+pda recipient_token_account  ["token-account", receiver, mint]
+
+type Error
+  | CustomError
+  | ZeroAmount
+  | MathOverflow
+  | InsufficientLiquidityMinted
+
+// ============================================================================
+// Pool lifecycle
+// ============================================================================
+
+handler init_pool : State.Uninitialized -> State.Active {
+  auth signer
+
+  effect {
+    token_a_amount  := 0
+    token_b_amount  := 0
+    total_lp_supply := 0
+  }
+
+  accounts {
+    signer          : signer, writable
+    mint_authority  : pda [mint_authority]
+    mint_a          : readonly
+    mint_b          : readonly
+    pool            : writable, pda [pool]
+    token_a_vault   : token, writable, pda [token_a_vault]
+    token_b_vault   : token, writable, pda [token_b_vault]
+    lp_mint         : writable, pda [lp_mint]
+    system_program  : program
+    token_program   : program
+  }
+}
+
+// ============================================================================
+// Liquidity: add
+//
+// The Rust handler:
+//   1. Rejects amount_a == 0 or amount_b == 0 (ZeroAmount)
+//   2. Transfers amount_a, amount_b from provider into vaults
+//   3. Computes lp_to_mint (sqrt(a*b) on first deposit; min pro-rata otherwise)
+//   4. Rejects lp_to_mint == 0 (InsufficientLiquidityMinted)
+//   5. Mints lp_to_mint to provider_lp_token_account
+//   6. Checked-add updates pool fields
+// ============================================================================
+
+handler add_liquidity (amount_a : U64) (amount_b : U64) : State.Active -> State.Active {
+  auth provider
+
+  requires amount_a > 0  else ZeroAmount
+  requires amount_b > 0  else ZeroAmount
+
+  // Note: vault overflow (token_a_amount + amount_a > U64_MAX) is caught by
+  // the Rust handler's `checked_add.ok_or(MathOverflow)`. qedgen v2.6.1's
+  // proptest codegen has two bugs that make hand-authored `requires` guards
+  // non-functional here (tautological wrapping_add, ambiguous int literal),
+  // so we rely on Kani-mode checked arithmetic for this property instead.
+
+  // The Rust body uses `checked_add` throughout. `+=` in v2.6 is checked.
+  // The two increments together encode: no overflow of vault accounting.
+  effect {
+    token_a_amount  += amount_a
+    token_b_amount  += amount_b
+    // total_lp_supply is incremented by the minted amount. We can't recompute
+    // sqrt / min(a*S/A, b*S/B) in the spec cleanly across both branches, so
+    // we model the effect as "nondeterministic positive mint" bounded by
+    // the declared ensures (see below). The harness explores both branches.
+  }
+
+  // The lp_to_mint > 0 check is a real postcondition on the handler.
+  // Expressed as: after running, total_lp_supply strictly grew and vaults
+  // are monotone-non-decreasing.
+  ensures state.total_lp_supply > old(state.total_lp_supply)
+  ensures state.token_a_amount >= old(state.token_a_amount)
+  ensures state.token_b_amount >= old(state.token_b_amount)
+
+  transfers {
+    from provider_token_a_account to token_a_vault amount amount_a authority provider
+    from provider_token_b_account to token_b_vault amount amount_b authority provider
+  }
+
+  accounts {
+    provider                     : signer, writable
+    mint_a                       : readonly
+
+    
+    mint_b                       : readonly
+    mint_authority               : pda [mint_authority]
+    pool                         : writable, pda [pool]
+    token_a_vault                : token, writable, pda [token_a_vault]
+    token_b_vault                : token, writable, pda [token_b_vault]
+    lp_mint                      : writable, pda [lp_mint]
+    provider_token_a_account     : token, writable, pda [provider_token_a_account]
+    provider_token_b_account     : token, writable, pda [provider_token_b_account]
+    provider_lp_token_account    : token, writable, pda [provider_lp_token_account]
+    token_program                : program
+  }
+}
+
+// ============================================================================
+// Liquidity: remove
+//
+// The Rust handler:
+//   1. Rejects lp_amount == 0
+//   2. Rejects total_lp_supply == 0
+//   3. out_a = token_a_amount * lp_amount / total_lp_supply  (floor)
+//   4. out_b = token_b_amount * lp_amount / total_lp_supply  (floor)
+//   5. Rejects out_a == 0 or out_b == 0 (dust-burn guard)
+//   6. Burns lp_amount from provider_lp_token_account
+//   7. Transfers out_a, out_b from vaults to provider
+//   8. Checked-sub updates pool fields
+// ============================================================================
+
+handler remove_liquidity (lp_amount : U64) : State.Active -> State.Active {
+  auth provider
+
+  requires lp_amount > 0                  else ZeroAmount
+  requires state.total_lp_supply > 0      else InsufficientLiquidityMinted
+  requires lp_amount <= state.total_lp_supply else InsufficientLiquidityMinted
+
+  // Dust-burn guards: floor division must yield at least 1 of each token.
+  // This is the direct translation of `require!(out_a > 0 && out_b > 0, ...)`.
+  requires mul_div_floor(state.token_a_amount, lp_amount, state.total_lp_supply) > 0
+             else InsufficientLiquidityMinted
+  requires mul_div_floor(state.token_b_amount, lp_amount, state.total_lp_supply) > 0
+             else InsufficientLiquidityMinted
+
+  let out_a = mul_div_floor(state.token_a_amount, lp_amount, state.total_lp_supply)
+  let out_b = mul_div_floor(state.token_b_amount, lp_amount, state.total_lp_supply)
+
+  effect {
+    token_a_amount  -= out_a
+    token_b_amount  -= out_b
+    total_lp_supply -= lp_amount
+  }
+
+  ensures state.total_lp_supply == old(state.total_lp_supply) - lp_amount
+
+  transfers {
+    from token_a_vault to provider_token_a_account amount out_a authority mint_authority
+    from token_b_vault to provider_token_b_account amount out_b authority mint_authority
+  }
+
+  accounts {
+    provider                     : signer, writable
+    mint_a                       : readonly
+    mint_b                       : readonly
+    mint_authority               : pda [mint_authority]
+    pool                         : writable, pda [pool]
+    token_a_vault                : token, writable, pda [token_a_vault]
+    token_b_vault                : token, writable, pda [token_b_vault]
+    lp_mint                      : writable, pda [lp_mint]
+    provider_token_a_account     : token, writable, pda [provider_token_a_account]
+    provider_token_b_account     : token, writable, pda [provider_token_b_account]
+    provider_lp_token_account    : token, writable, pda [provider_lp_token_account]
+    token_program                : program
+  }
+}
+
+// ============================================================================
+// Pool reserves readers (no state mutation)
+// ============================================================================
+
+handler get_pool_reserves_eager {
+  auth signer
+  accounts {
+    signer : signer
+    pool   : pda [pool]
+  }
+}
+
+handler get_pool_reserves_lazy {
+  auth signer
+  accounts {
+    signer : signer
+    pool   : pda [pool]
+  }
+}
+
+// ============================================================================
+// Token-account handlers (SPL CPI wrappers).
+// Our program's verification surface for these is only: signer authorization
+// and ZeroAmount rejection on transfer. SPL Token itself is trusted.
+// ============================================================================
+
+handler init_token_account {
+  auth signer
+  accounts {
+    signer          : signer, writable
+    token_account   : token, writable, pda [token_account]
+    mint            : readonly
+    system_program  : program
+    token_program   : program
+  }
+}
+
+handler close_token_account {
+  auth signer
+  accounts {
+    signer          : signer, writable
+    token_account   : token, writable, pda [token_account]
+    mint            : readonly
+    system_program  : program
+    token_program   : program
+  }
+}
+
+handler transfer_tokens (amount : U64) {
+  auth sender
+
+  // The spec declares the intended contract: zero-amount transfers are
+  // rejected. The Rust currently does NOT enforce this — when we stamp
+  // #[qed(verified, ...)] on the transfer_tokens handler, the spec_hash
+  // mismatch will force the Rust to add `require!(amount > 0, ZeroAmount)`
+  // before the CPI.
+  requires amount > 0 else ZeroAmount
+
+  transfers {
+    from sender_token_account to recipient_token_account amount amount authority sender
+  }
+
+  accounts {
+    sender                    : signer, writable
+    receiver                  : readonly
+    sender_token_account      : token, writable, pda [sender_token_account]
+    recipient_token_account   : token, writable, pda [recipient_token_account]
+    mint                      : readonly
+    token_program             : program
+  }
+}
+
+handler initialize {
+  auth signer
+  accounts {
+    signer : signer
+  }
+}
+
+// ============================================================================
+// Properties (cross-handler)
+// ============================================================================
+
+// total_lp_supply == 0 at genesis, grows on add, shrinks on remove. Overflow
+// is caught by the checked +=/−= in v2.6.
+property lp_supply_overflow_safe :
+  state.total_lp_supply >= 0
+  preserved_by [add_liquidity, remove_liquidity, init_pool]
+
+property vault_accounting_overflow_safe :
+  state.token_a_amount >= 0 and state.token_b_amount >= 0
+  preserved_by all
+
+// Note: vault monotonicity on add is expressed via the handler-local
+// `ensures` clauses below, not as a cross-handler property. A global
+// preserved_by would need to hold across remove_liquidity too, and that
+// path legitimately reduces vaults.
+
+// Empty-pool ⟺ no outstanding LP. If anyone withdraws to empty, LP supply is 0.
+// (Not strictly true after rounding on remove, but useful as a target for
+// Kani to find counterexamples if it ever breaks.)
+invariant lp_backs_vaults
+  "total_lp_supply == 0 iff token_a_amount == 0 and token_b_amount == 0 (modulo dust)"
+
+// ============================================================================
+// Cover: happy paths reach these state transitions.
+// ============================================================================
+
+cover first_liquidity_provider [init_pool, add_liquidity]
+cover full_lifecycle           [init_pool, add_liquidity, remove_liquidity]

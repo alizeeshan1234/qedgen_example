@@ -1,0 +1,6 @@
+{
+  "name": "anchor_v2_example",
+  "spec": "programs/anchor_v2_example/anchor_v2_example.qedspec",
+  "interfaces_dir": ".qed/interfaces",
+  "created_at": "1776887840s-since-epoch"
+}

@@ -42,4 +42,12 @@ pub mod anchor_v2_example {
     pub fn remove_liquidity(ctx: Context<RemoveLiquidity>, lp_amount: u64) -> Result<()> {
         remove_liquidity::handler(ctx, lp_amount)
     }
+
+    pub fn get_pool_reserves_eager(ctx: Context<GetPoolReservesEager>) -> Result<()> {
+        get_pool_reserves::handler_eager(ctx)
+    }
+
+    pub fn get_pool_reserves_lazy(ctx: Context<GetPoolReservesLazy>) -> Result<()> {
+        get_pool_reserves::handler_lazy(ctx)
+    }
 }
